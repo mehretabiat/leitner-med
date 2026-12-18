@@ -1,0 +1,34 @@
+{
+  "name": "leitner-med",
+  "version": "2.0.0",
+  "description": "Leitner flashcards for medical terms with AI",
+  "main": "index.js",
+  "scripts": {
+    "build:web": "node scripts/build-web.mjs",
+    "android": "node scripts/build-web.mjs && npx cap add android && node scripts/prepare-android.mjs && npx cap sync android"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@capacitor-community/text-to-speech": "^8.0.2",
+    "@capacitor/android": "^8.7.1",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/browser": "^8.0.5",
+    "@capacitor/core": "^8.7.1",
+    "@capacitor/filesystem": "^8.1.6",
+    "@capacitor/local-notifications": "^8.3.1",
+    "@capacitor/share": "^8.0.3",
+    "docx": "^9.18.0",
+    "jspdf": "^4.2.1",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "^4.10.38",
+    "vazirmatn": "^33.0.3",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.7.1",
+    "esbuild": "^0.28.2"
+  }
+}
