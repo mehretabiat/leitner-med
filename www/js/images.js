@@ -5,10 +5,43 @@
 const WIKI = 'https://en.wikipedia.org';
 const COMMONS = 'https://commons.wikimedia.org/w/api.php';
 
+// On the phone, requests go through Android's native HTTP (no browser CORS limits, proper User-Agent,
+// which Wikimedia requires). In a normal browser, plain fetch is used.
+const UA = 'LeitnerMed/2.1 (Android flashcard app for medical students; educational use)';
+function nativeHttp() {
+  const C = window.Capacitor;
+  if (!C?.isNativePlatform?.()) return null;
+  return C.Plugins?.CapacitorHttp || null;
+}
+export let lastImageError = '';
 async function getJSON(url) {
+  const H = nativeHttp();
+  if (H) {
+    const r = await H.get({ url, headers: { Accept: 'application/json', 'User-Agent': UA, 'Api-User-Agent': UA }, responseType: 'json', connectTimeout: 15000, readTimeout: 20000 });
+    if (r.status >= 400) throw new Error('HTTP ' + r.status);
+    return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+  }
   const r = await fetch(url, { headers: { Accept: 'application/json' } });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
+}
+async function getBlob(url) {
+  const H = nativeHttp();
+  if (H) {
+    const r = await H.get({ url, headers: { 'User-Agent': UA, Referer: 'https://en.wikipedia.org/' }, responseType: 'blob', connectTimeout: 15000, readTimeout: 30000 });
+    if (r.status >= 400) throw new Error('HTTP ' + r.status);
+    const ct = (r.headers?.['Content-Type'] || r.headers?.['content-type'] || 'image/jpeg').split(';')[0];
+    return (await fetch(`data:${ct};base64,${r.data}`)).blob();
+  }
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.blob();
+}
+async function openverse(q, add, n = 8) {
+  try {
+    const j = await getJSON(`https://api.openverse.org/v1/images/?q=${encodeURIComponent(q)}&page_size=${n}&mature=false`);
+    (j.results || []).forEach(x => add(x.thumbnail || x.url));
+  } catch (e) { lastImageError = 'Openverse: ' + e.message; }
 }
 
 const BAD = /(flag|icon|logo|symbol|map|signature|commons-logo|wiki|disambig|question_book|edit-clear|\.svg$)/i;
@@ -23,7 +56,7 @@ export async function findImageCandidates({ en, wiki, imgQuery }) {
     try {
       const j = await getJSON(`${WIKI}/api/rest_v1/page/summary/${encodeURIComponent(title.replace(/ /g, '_'))}?redirect=true`);
       add(j.thumbnail?.source);
-    } catch {}
+    } catch (e) { lastImageError = 'Wikipedia: ' + e.message; }
     if (out.length) break;
   }
   // 2) Wikipedia search
@@ -31,14 +64,15 @@ export async function findImageCandidates({ en, wiki, imgQuery }) {
     const q = encodeURIComponent(wiki || en);
     const j = await getJSON(`${WIKI}/w/api.php?action=query&format=json&origin=*&generator=search&gsrsearch=${q}&gsrlimit=4&prop=pageimages&piprop=thumbnail&pithumbsize=640`);
     Object.values(j.query?.pages || {}).sort((a, b) => a.index - b.index).forEach(p => add(p.thumbnail?.source));
-  } catch {}
+  } catch (e) { lastImageError = 'Wikipedia: ' + e.message; }
   // 3) Wikimedia Commons files
   try {
     const q = encodeURIComponent(`${imgQuery || en} filetype:bitmap`);
     const j = await getJSON(`${COMMONS}?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrsearch=${q}&gsrlimit=8&prop=imageinfo&iiprop=url|mime&iiurlwidth=640`);
     Object.values(j.query?.pages || {}).sort((a, b) => a.index - b.index)
       .forEach(p => { const ii = p.imageinfo?.[0]; if (ii && /jpeg|png|webp/.test(ii.mime)) add(ii.thumburl || ii.url); });
-  } catch {}
+  } catch (e) { lastImageError = 'Commons: ' + e.message; }
+  if (out.length < 2) await openverse(imgQuery || en, add, 6);
   return out;
 }
 
@@ -53,15 +87,14 @@ export async function searchImages(query, limit = 24) {
     getJSON(`${COMMONS}?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(query + ' filetype:bitmap')}&gsrlimit=20&prop=imageinfo&iiprop=url|mime&iiurlwidth=480`)
       .then(j => Object.values(j.query?.pages || {}).sort((a, b) => a.index - b.index)
         .forEach(p => { const ii = p.imageinfo?.[0]; if (ii && /jpeg|png|webp/.test(ii.mime)) add(ii.thumburl || ii.url); })).catch(() => {}),
+    openverse(query, add, 12),
   ]);
   return out.slice(0, limit);
 }
 
 /** Download a remote image and shrink it into a JPEG data URL (stored offline). */
 export async function toDataURL(src, max = 640, quality = 0.82) {
-  const r = await fetch(src);
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const blob = await r.blob();
+  const blob = await getBlob(src);
   return shrinkBlob(blob, max, quality);
 }
 

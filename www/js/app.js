@@ -1,7 +1,8 @@
 import { db, uid, persist } from './db.js';
 import { grade, reverseGrade, preview, buildQueue, dailyPlan, BOX_LABELS, BOX_NAMES, MASTERED, dayKey, addDays, placeIn } from './srs.js';
-import { PROVIDERS, askJSON, listModels, extractPrompt, textExtractPrompt, enrichPrompt, explainPrompt, normalizeItems } from './ai.js';
+import { PROVIDERS, GEMINI_SPEED, modelFor, askJSON, listModels, extractPrompt, textExtractPrompt, enrichPrompt, explainPrompt, normalizeItems } from './ai.js';
 import { findImageCandidates, searchImages, toDataURL, shrinkBlob, pageToBase64 } from './images.js';
+import * as IMG from './images.js';
 import { readFile, exportCards, IMPORT_ACCEPT, EXPORT_FORMATS } from './io.js';
 import * as N from './native.js';
 
@@ -82,7 +83,7 @@ const DEFAULTS = {
   notif: true, notifTimes: ['09:00', '21:00'],
   alarm: true, alarmTimes: ['19:00'],
   autoSpeak: false, speechRate: 0.85,
-  theme: 'auto', provider: 'gemini', apiKey: '', model: '', baseUrl: '', autoImages: true, aiComplete: true,
+  theme: 'auto', provider: 'gemini', aiSpeed: 'fast', apiKey: '', model: '', baseUrl: '', autoImages: true, aiComplete: true,
 };
 const S = {
   settings: { ...DEFAULTS }, decks: [], cards: [],
@@ -180,7 +181,7 @@ const imgQueue = [];
 let imgRunning = 0;
 function queueImages(cards) { cards.forEach(c => imgQueue.push(c.id)); pumpImages(); }
 function pumpImages() {
-  while (imgRunning < 3 && imgQueue.length) {
+  while (imgRunning < 2 && imgQueue.length) {
     const id = imgQueue.shift();
     imgRunning++;
     (async () => {
@@ -190,7 +191,12 @@ function pumpImages() {
       const left = imgQueue.length + imgRunning;
       if (S.screen !== 'study') {
         if (left) toast(`🖼 در حال یافتن تصویر… (${fa(left)} مانده)`, 1500);
-        else { toast('🖼 تصویرها آماده و در گوشی ذخیره شد'); if (S.screen === 'words') renderWordList(); if (S.screen === 'home') renderHome(); }
+        else {
+          const failed = S.cards.filter(c => c.imgStatus === 'none' && c.en && c.created > Date.now() - 3600e3).length;
+          if (failed) toast(`🖼 برای ${fa(failed)} لغت تصویری پیدا نشد${IMG.lastImageError ? ` (${esc(IMG.lastImageError)})` : ''}. از «ویرایش ← جستجوی تصویر» یا گالری اضافه کنید.`, 7000);
+          else toast('🖼 تصویرها آماده و در گوشی ذخیره شد');
+          if (S.screen === 'words') renderWordList(); if (S.screen === 'home') renderHome();
+        }
       }
       pumpImages();
     })();
@@ -722,7 +728,8 @@ function imageSearchDialog(card, after) {
       const run = async () => {
         $('#isRes', m).innerHTML = `<div class="pad">${busyHTML('در حال جستجو…')}</div>`;
         const list = await searchImages($('#isQ', m).value.trim() || card.en);
-        $('#isRes', m).innerHTML = list.length ? list.map(u => `<button data-u="${esc(u)}"><img src="${esc(u)}" loading="lazy"></button>`).join('') : '<div class="pad muted">چیزی پیدا نشد؛ عبارت دیگری امتحان کنید (انگلیسی بهتر جواب می‌دهد).</div>';
+        $('#isRes', m).innerHTML = list.length ? list.map(u => `<button data-u="${esc(u)}"><img src="${esc(u)}" loading="lazy"></button>`).join('')
+          : `<div class="pad muted">چیزی پیدا نشد؛ عبارت دیگری امتحان کنید (انگلیسی بهتر جواب می‌دهد).${IMG.lastImageError ? `<br><span class="small err ltr">${esc(IMG.lastImageError)}</span>` : ''}</div>`;
       };
       $('#isGo', m).onclick = run;
       $('#isQ', m).onkeydown = e => { if (e.key === 'Enter') run(); };
@@ -891,18 +898,15 @@ function setResults(items) {
 }
 
 async function aiOverPages(pages) {
-  const all = [];
-  try {
-    for (let i = 0; i < pages.length; i++) {
-      setBusy(true, `هوش مصنوعی در حال خواندن صفحه ${fa(i + 1)} از ${fa(pages.length)}…`);
-      all.push(...normalizeItems(await askJSON(S.settings, extractPrompt(subjectOf()), [pages[i]], t => setBusy(true, t))));
-    }
-  } catch (err) {
-    setBusy(false);
-    if (!all.length) { alertBox('خطا', esc(err.message)); return null; }
-    toast('بخشی از صفحه‌ها خوانده شد: ' + esc(err.message), 6000);
+  const all = []; let lastErr = null, failed = 0;
+  for (let i = 0; i < pages.length; i++) {
+    setBusy(true, `هوش مصنوعی در حال خواندن صفحه ${fa(i + 1)} از ${fa(pages.length)}…`);
+    try { all.push(...normalizeItems(await askJSON(S.settings, extractPrompt(subjectOf()), [pages[i]], t => setBusy(true, t)))); }
+    catch (err) { lastErr = err; failed++; if (err.status === 401 || err.status === 403) break; }
   }
   setBusy(false);
+  if (!all.length && lastErr) { alertBox('خطا', esc(lastErr.message)); return null; }
+  if (failed) toast(`${fa(failed)} صفحه خوانده نشد: ${esc(lastErr.message)}`, 7000);
   return all;
 }
 
@@ -914,19 +918,16 @@ async function extractPages() {
 
 async function aiOverText(text) {
   const chunks = [];
-  for (let i = 0; i < text.length; i += 7000) chunks.push(text.slice(i, i + 7000));
-  const all = [];
-  try {
-    for (let i = 0; i < chunks.length; i++) {
-      setBusy(true, `هوش مصنوعی در حال پیدا کردن اصطلاحات (${fa(i + 1)}/${fa(chunks.length)})…`);
-      all.push(...normalizeItems(await askJSON(S.settings, textExtractPrompt(chunks[i], subjectOf()), [], t => setBusy(true, t))));
-    }
-  } catch (err) {
-    setBusy(false);
-    if (!all.length) { alertBox('خطا', esc(err.message)); return null; }
-    toast('بخشی از متن پردازش شد: ' + esc(err.message), 6000);
+  for (let i = 0; i < text.length; i += 5000) chunks.push(text.slice(i, i + 5000));
+  const all = []; let lastErr = null, failed = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    setBusy(true, `هوش مصنوعی در حال پیدا کردن اصطلاحات (${fa(i + 1)}/${fa(chunks.length)})…`);
+    try { all.push(...normalizeItems(await askJSON(S.settings, textExtractPrompt(chunks[i], subjectOf()), [], t => setBusy(true, t)))); }
+    catch (err) { lastErr = err; failed++; if (err.status === 401 || err.status === 403) break; }
   }
   setBusy(false);
+  if (!all.length && lastErr) { alertBox('خطا', esc(lastErr.message)); return null; }
+  if (failed) toast(`بخشی از متن پردازش نشد: ${esc(lastErr.message)}`, 7000);
   return all;
 }
 
@@ -960,20 +961,39 @@ async function enrichText() {
   const out = await enrichLines(lines);
   if (out) { S.add.text = ''; setResults(out); }
 }
+// Small batches, two at a time; a failed batch is retried once and never stops the others.
+// Returns one item per input line (lines the AI could not handle are kept as typed).
 async function enrichLines(lines) {
-  const out = [];
-  try {
-    for (let i = 0; i < lines.length; i += 20) {
-      setBusy(true, `ساخت کارت‌ها با هوش مصنوعی ${fa(Math.min(i + 20, lines.length))}/${fa(lines.length)}…`);
-      out.push(...normalizeItems(await askJSON(S.settings, enrichPrompt(lines.slice(i, i + 20), subjectOf()), [], t => setBusy(true, t))));
+  const B = 8;
+  const batches = [];
+  for (let i = 0; i < lines.length; i += B) batches.push({ start: i, lines: lines.slice(i, i + B) });
+  const out = new Array(lines.length).fill(null);
+  let done = 0, lastErr = null, failed = 0, stop = false;
+  const runOne = async b => {
+    for (let attempt = 0; attempt < 2 && !stop; attempt++) {
+      try {
+        const items = normalizeItems(await askJSON(S.settings, enrichPrompt(b.lines, subjectOf()), [], t => setBusy(true, t)));
+        items.slice(0, b.lines.length).forEach((it, k) => out[b.start + k] = it);
+        return;
+      } catch (err) { lastErr = err; if (err.status === 401 || err.status === 403) { stop = true; return; } }
     }
-  } catch (err) {
-    setBusy(false);
-    if (!out.length) { alertBox('خطا', esc(err.message)); return null; }
-    toast('بخشی کامل شد: ' + esc(err.message), 6000);
-  }
+    failed += b.lines.length;
+  };
+  const queue = batches.slice();
+  setBusy(true, `ساخت کارت‌ها با هوش مصنوعی ۰/${fa(lines.length)}…`);
+  await Promise.all([0, 1].map(async () => {
+    while (queue.length && !stop) {
+      const b = queue.shift();
+      await runOne(b);
+      done += b.lines.length;
+      setBusy(true, `ساخت کارت‌ها با هوش مصنوعی ${fa(Math.min(done, lines.length))}/${fa(lines.length)}…`);
+    }
+  }));
   setBusy(false);
-  return out;
+  const got = out.filter(Boolean).length;
+  if (!got && lastErr) { alertBox('خطا', esc(lastErr.message)); return null; }
+  if (failed || stop) toast(`${fa(lines.length - got)} لغت با هوش مصنوعی کامل نشد${lastErr ? ': ' + esc(lastErr.message) : ''}. بعداً با «✨ تکمیل با AI» در ویرایش لغت کاملشان کنید.`, 8000);
+  return out.map((it, i) => it || { en: /[\u0600-\u06FF]/.test(lines[i]) ? '' : lines[i].split(' - ')[0], fa: /[\u0600-\u06FF]/.test(lines[i]) ? lines[i] : '', desc: '' });
 }
 function plainText() {
   const lines = parseLines(S.add.text || '');
@@ -1170,7 +1190,7 @@ function renderSettings() {
     gemini: `<ol class="guide">
         <li>دکمه زیر را بزنید تا صفحه <b>Google AI Studio</b> باز شود و با حساب گوگل (جیمیل) وارد شوید.${''}</li>
         <li>روی <b>Create API key</b> بزنید (اگر پرسید، یک پروژه بسازید یا انتخاب کنید).</li>
-        <li>کلیدی که با <b class="ltr">AIza</b> شروع می‌شود را <b>کپی</b> کنید.</li>
+        <li>کلید ساخته‌شده (با <b class="ltr">AQ.</b> یا <b class="ltr">AIza</b> شروع می‌شود) را با دکمه کپی کنارش <b>کپی</b> کنید.</li>
         <li>به همین صفحه برگردید، در کادر «کلید API» <b>بچسبانید</b> و «بررسی اتصال» را بزنید.</li>
       </ol><p class="small muted">کاملاً رایگان است (با سقف روزانه که برای چند صد لغت در روز کافی است). در ایران برای این مرحله و موقع افزودن لغت فیلترشکن لازم است؛ مرور روزانه آفلاین است.</p>`,
     openai: `<ol class="guide"><li>اشتراک ChatGPT Plus/Pro شامل API نیست و جدا پرداخت می‌شود.</li><li>در platform.openai.com با همان حساب وارد شوید و از Billing اعتبار (مثلاً ۵ دلار) بخرید.</li><li>از بخش API keys یک کلید بسازید (شروع با <span class="ltr">sk-</span>) و اینجا بچسبانید.</li></ol>`,
@@ -1183,10 +1203,12 @@ function renderSettings() {
     <div class="ai-status ${st.apiKey ? 'on' : ''}">${st.apiKey ? '● متصل (کلید ذخیره شده)' : '○ هنوز وصل نشده'}</div>
     ${guide}
     <button class="btn block" data-act="getKey" style="margin-bottom:12px">🔑 باز کردن صفحه دریافت کلید ${p.name}</button>
+    ${st.provider === 'gemini' ? `<label class="field"><span>سرعت یا دقت</span>${seg('aiSpeed', [['fast', 'سریع (پیشنهادی)'], ['balanced', 'متعادل'], ['accurate', 'دقیق ولی کند']], st.model ? '' : (st.aiSpeed || 'fast'))}
+      <span class="small muted">مدل فعلی: <span class="ltr">${esc(modelFor(st))}</span>${/pro/i.test(modelFor(st)) ? ' — <b class="c-again">مدل‌های Pro کند هستند و سهمیه رایگان کمی دارند؛ برای افزودن لغت «سریع» را انتخاب کنید.</b>' : ''}</span></label>` : ''}
     ${st.provider === 'custom' ? `<label class="field"><span>آدرس API</span><input type="text" id="sBase" dir="ltr" value="${esc(st.baseUrl || p.base)}"></label>` : ''}
-    <label class="field"><span>کلید API</span><div class="row gap6"><input type="password" id="sKey" class="grow ltr" dir="ltr" value="${esc(st.apiKey)}" placeholder="${st.provider === 'gemini' ? 'AIza…' : 'sk-…'}" autocomplete="off"><button class="btn" data-act="paste">📋</button><button class="btn" data-act="showKey">👁</button></div></label>
-    <label class="field"><span>مدل ${p.model ? `(پیش‌فرض: <span class="ltr">${p.model}</span>)` : ''}</span>
-      <div class="row gap6"><input type="text" id="sModel" class="grow ltr" dir="ltr" value="${esc(st.model)}" placeholder="${p.model || 'انتخاب از لیست'}"><button class="btn" data-act="models">لیست مدل‌ها</button></div></label>
+    <label class="field"><span>کلید API</span><div class="row gap6"><input type="password" id="sKey" class="grow ltr" dir="ltr" value="${esc(st.apiKey)}" placeholder="${st.provider === 'gemini' ? 'AQ.… یا AIza…' : 'sk-…'}" autocomplete="off"><button class="btn" data-act="paste">📋</button><button class="btn" data-act="showKey">👁</button></div></label>
+    <label class="field"><span>مدل دلخواه (اختیاری؛ خالی بگذارید تا از «سرعت» بالا استفاده شود)</span>
+      <div class="row gap6"><input type="text" id="sModel" class="grow ltr" dir="ltr" value="${esc(st.model)}" placeholder="${esc(modelFor({ ...st, model: '' })) || 'انتخاب از لیست'}"><button class="btn" data-act="models">لیست مدل‌ها</button></div></label>
     <button class="btn primary block" data-act="testAI">بررسی اتصال</button>
   </div>
 
@@ -1242,7 +1264,7 @@ function renderSettings() {
     <h3>🎨 ظاهر</h3>
     ${seg('theme', [['auto', 'خودکار'], ['light', 'روشن'], ['dark', 'تیره']], st.theme)}
   </div>
-  <p class="small muted center">لایتنر پزشکی · نسخه ۲.۰</p>`;
+  <p class="small muted center">لایتنر پزشکی · نسخه ۲.۱</p>`;
 
   refreshPerms();
 
@@ -1253,6 +1275,7 @@ function renderSettings() {
       if (name === 'dailyLimit') { v = +v; if (st.newLimit > v || st.newLimit === st.dailyLimit) st.newLimit = v; }
       if (name === 'speechRate') v = +v;
       if (name === 'provider' && v !== st.provider) { st.model = ''; }
+      if (name === 'aiSpeed') st.model = '';
       st[name] = v; await saveSettings();
       if (name === 'theme') applyTheme();
       if (name === 'dailyLimit') scheduleAllReminders();

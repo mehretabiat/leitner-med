@@ -4,9 +4,22 @@
 //  openai : ChatGPT models through the OpenAI API (platform.openai.com, pay per use)
 //  custom : any OpenAI-compatible service (e.g. OpenRouter – has free models)
 
+// Speed presets for Gemini (used when no model is typed by hand)
+export const GEMINI_SPEED = {
+  fast: 'gemini-flash-lite-latest',   // fastest, highest free limits – recommended for adding words
+  balanced: 'gemini-flash-latest',
+  accurate: 'gemini-pro-latest',      // slow, low free limits
+};
+export function modelFor(cfg) {
+  const p = PROVIDERS[cfg.provider] || PROVIDERS.gemini;
+  if (cfg.model) return cfg.model.trim();
+  if (cfg.provider === 'gemini') return GEMINI_SPEED[cfg.aiSpeed || 'fast'];
+  return p.model;
+}
+
 export const PROVIDERS = {
-  gemini: { name: 'Google Gemini', model: 'gemini-flash-latest', base: 'https://generativelanguage.googleapis.com/v1beta',
-    fallbacks: ['gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
+  gemini: { name: 'Google Gemini', model: 'gemini-flash-lite-latest', base: 'https://generativelanguage.googleapis.com/v1beta',
+    fallbacks: ['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'],
     keyUrl: 'https://aistudio.google.com/apikey' },
   openai: { name: 'ChatGPT (OpenAI)', model: 'gpt-5-mini', base: 'https://api.openai.com/v1', fallbacks: [], keyUrl: 'https://platform.openai.com/api-keys' },
   custom: { name: 'OpenRouter / سایر', model: '', base: 'https://openrouter.ai/api/v1', fallbacks: [], keyUrl: 'https://openrouter.ai/keys' },
@@ -75,7 +88,7 @@ function parseJSON(text) {
 
 class HttpError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
-async function http(url, opts, timeoutMs = 150000) {
+async function http(url, opts, timeoutMs = 240000) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   let res;
@@ -98,15 +111,31 @@ async function http(url, opts, timeoutMs = 150000) {
   return body ? JSON.parse(body) : {};
 }
 
+const noThinking = new Set();
+function thinkingFor(model) {
+  if (noThinking.has(model)) return null;
+  if (/2\.5-flash/.test(model)) return { thinkingBudget: 0 };   // 2.5 Flash: thinking off
+  if (/2\.5-pro/.test(model)) return { thinkingBudget: 128 };   // minimum allowed
+  if (/2\.0|1\.5/.test(model)) return null;
+  return { thinkingLevel: 'low' };                               // Gemini 3.x & "-latest" aliases
+}
 async function callGemini(cfg, model, prompt, images) {
   const p = PROVIDERS.gemini;
   const url = `${p.base}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`;
   const parts = [{ text: prompt }, ...images.map(im => ({ inlineData: { mimeType: im.mime || 'image/jpeg', data: im.b64 || im } }))];
-  const j = await http(url, {
+  const send = think => http(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey.trim() },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json' } }),
-  });
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: 'user', parts }],
+      generationConfig: { responseMimeType: 'application/json', ...(think ? { thinkingConfig: think } : {}) } }),
+  }, 240000);
+  let j;
+  const think = thinkingFor(model);
+  try { j = await send(think); }
+  catch (e) {
+    if (think && e.status === 400 && /think/i.test(e.message)) { noThinking.add(model); j = await send(null); }
+    else throw e;
+  }
   const text = (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('');
   if (!text && j.promptFeedback?.blockReason) throw new HttpError('درخواست توسط Gemini رد شد: ' + j.promptFeedback.blockReason, 400);
   return parseJSON(text);
@@ -120,7 +149,7 @@ async function callOpenAI(cfg, model, prompt, images) {
   const body = { model, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content }], response_format: { type: 'json_object' } };
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey.trim()}` };
   if (cfg.provider === 'custom') { headers['HTTP-Referer'] = 'https://leitner-med.app'; headers['X-Title'] = 'Leitner Med'; }
-  const j = await http(`${base}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) });
+  const j = await http(`${base}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, 240000);
   return parseJSON(j.choices?.[0]?.message?.content);
 }
 
@@ -131,7 +160,7 @@ async function callOpenAI(cfg, model, prompt, images) {
 export async function askJSON(cfg, prompt, images = [], onStatus) {
   if (!cfg.apiKey) throw new Error('ابتدا در تنظیمات، هوش مصنوعی را وصل کنید (کلید API).');
   const p = PROVIDERS[cfg.provider] || PROVIDERS.gemini;
-  const first = (cfg.model || p.model).trim();
+  const first = modelFor(cfg);
   const models = [first, ...p.fallbacks.filter(m => m !== first)];
   let lastErr;
   for (const model of models) {
