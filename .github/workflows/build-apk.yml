@@ -1,0 +1,84 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Uploading project-upload.zip through the GitHub website unpacks it into the repo.
+      - name: Unpack uploaded project (if any)
+        run: |
+          if [ -f project-upload.zip ]; then
+            unzip -o -q project-upload.zip -d .
+            git rm -q --cached project-upload.zip || true
+            rm -f project-upload.zip
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -q -m "Unpack uploaded project" && git push || true
+          fi
+          if [ ! -f package.json ]; then echo "No project yet - nothing to build."; echo "SKIP=1" >> $GITHUB_ENV; fi
+
+      - uses: actions/setup-node@v4
+        if: env.SKIP != '1'
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        if: env.SKIP != '1'
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+        if: env.SKIP != '1'
+
+      - name: Signing key (same key for every build, so updates keep your data)
+        if: env.SKIP != '1'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore; echo "Using saved signing key"; else echo "::warning::ANDROID_KEYSTORE_B64 secret missing: a temporary key is used"; fi
+
+      - name: Build web assets & Android project
+        if: env.SKIP != '1'
+        run: |
+          npm ci
+          node scripts/build-web.mjs
+          rm -rf android
+          npx cap add android
+          node scripts/prepare-android.mjs
+          npx cap sync android
+
+      - name: Build APK
+        if: env.SKIP != '1'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk ../LeitnerMed.apk
+
+      - uses: actions/upload-artifact@v4
+        if: env.SKIP != '1'
+        with:
+          name: LeitnerMed-APK
+          path: LeitnerMed.apk
+
+      - name: Publish release
+        if: env.SKIP != '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: لایتنر پزشکی ${{ github.run_number }}
+          make_latest: true
+          files: LeitnerMed.apk
