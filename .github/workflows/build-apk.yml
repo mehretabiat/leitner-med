@@ -39,9 +39,6 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - uses: android-actions/setup-android@v3
-        if: env.SKIP != '1'
-
       - name: Signing key (same key for every build, so updates keep your data)
         if: env.SKIP != '1'
         env:
@@ -64,6 +61,7 @@ jobs:
         if: env.SKIP != '1'
         working-directory: android
         run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk ../LeitnerMed.apk
