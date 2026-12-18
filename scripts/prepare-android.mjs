@@ -89,4 +89,26 @@ let g = readFileSync(gradlePath, 'utf8');
 const run = parseInt(process.env.GITHUB_RUN_NUMBER || '1', 10);
 g = g.replace(/versionCode \d+/, `versionCode ${run}`).replace(/versionName "[^"]*"/, `versionName "2.0.${run}"`);
 writeFileSync(gradlePath, g);
+// 5) Signing: always sign with the app's own fixed key (CI writes it to ~/.android/debug.keystore from a secret)
+//    so every new version installs over the old one without losing data.
+const home = process.env.HOME || process.env.USERPROFILE || '';
+const ks = [process.env.LEITNER_KEYSTORE, join(home, '.android', 'debug.keystore')].find(f => f && existsSync(f));
+if (ks && process.env.CI) {
+  copyFileSync(ks, 'android/app/leitner.keystore');
+  let g2 = readFileSync(gradlePath, 'utf8');
+  if (!g2.includes('leitner.keystore')) {
+    g2 = g2.replace(/android\s*\{/, `android {
+    signingConfigs {
+        debug {
+            storeFile file('leitner.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+            storeType 'pkcs12'
+        }
+    }`);
+    writeFileSync(gradlePath, g2);
+  }
+  console.log('signing with fixed key from', ks);
+} else console.log('WARNING: fixed signing key not found, default debug key will be used');
 console.log('android project prepared');
